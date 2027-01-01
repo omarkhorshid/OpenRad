@@ -718,6 +718,15 @@
                     <input type="number" id="port" name="port" min="1" max="65535" required>
                 </div>
                 <div class="form-group">
+                    <div class="Setting-item">
+                        <label for="mqttTls" class="toggle-label" title="Encrypts the connection with TLS 1.2. The broker certificate is not verified.">Use TLS:</label>
+                        <label class="toggle-switch">
+                            <input type="checkbox" id="mqttTls" name="tls" class="toggle-checkbox" onchange="onMQTTTlsToggle()">
+                            <span class="slider round"></span>
+                        </label>
+                    </div>
+                </div>
+                <div class="form-group">
                     <label for="username">Username:</label>
                     <input type="text" id="username" name="username">
                 </div>
@@ -1146,6 +1155,8 @@
         formData.forEach(function(value, key){
             mqttSettings[key] = value;
         });
+        // FormData omits unchecked boxes and sends "on" for checked ones; send a real boolean
+        mqttSettings.tls = document.getElementById("mqttTls").checked;
 
         try {
             const response = await fetch('/settings/mqtt', {
@@ -1178,6 +1189,7 @@
                 const data = await response.json();
                 document.getElementById("broker").value = data.broker;
                 document.getElementById("port").value = data.port;
+                document.getElementById("mqttTls").checked = !!data.tls;
                 document.getElementById("username").value = data.username;
                 //document.getElementById("mqttPassword").value = data.password;
                 document.getElementById("mqttPassword").placeholder = data.password; // replace if you don't care about security
@@ -1191,6 +1203,18 @@
         } catch (error) {
             console.error('Error loading MQTT settings:', error);
             showToast("Failed to load MQTT settings", 'error');
+        }
+    }
+
+    // Switch between the standard MQTT (1883) and MQTT over TLS (8883) ports
+    // when TLS is toggled, unless the user has set a custom port
+    function onMQTTTlsToggle() {
+        const port = document.getElementById("port");
+        const tls = document.getElementById("mqttTls").checked;
+        if (tls && port.value === "1883") {
+            port.value = "8883";
+        } else if (!tls && port.value === "8883") {
+            port.value = "1883";
         }
     }
 
@@ -1548,7 +1572,7 @@
     window.onload = loadSettings;
 
     // Event listeners to save settings whenever a value changes
-    document.querySelectorAll('input[type="checkbox"], input[type="number"]').forEach(input => {
+    document.querySelectorAll('input[type="checkbox"]:not(#mqttTls), input[type="number"]').forEach(input => {
         input.addEventListener('change', async function() {
             const settings = {
                 "generalSettings": {

@@ -6,6 +6,7 @@
 #include "settings.h"
 #include <ArduinoJson.h>
 #include <PubSubClient.h>
+#include <WiFiClientSecure.h>
 #include "geiger.h"
 #include <string.h>
 #include "time.h"
@@ -17,8 +18,58 @@ AsyncWebServer server(80);
 
 AsyncWebSocket ws("/ws");
 
-WiFiClient espClient;
-PubSubClient client(espClient);
+WiFiClient plainClient;
+WiFiClientSecure tlsClient;
+PubSubClient client(plainClient);
+
+#define MQTT_TLS_HANDSHAKE_TIMEOUT_S 10
+
+// Thread-safety model for the MQTT client:
+// - mqtt_client_mutex guards `client` (and the transports) plus the MQTT
+//   settings strings it points into (PubSubClient keeps a raw pointer to the
+//   host string). Only mqtt_task takes it in normal operation, and it may hold
+//   it for a whole TLS handshake.
+// - Other tasks (AsyncTCP web handlers, the LVGL GUI) never touch the client.
+//   They post requests (disconnect / new settings) that mqtt_task applies
+//   under the client mutex, so they never block on a slow connect.
+// - mqtt_request_mutex guards the pending-request slot and readers of the MQTT
+//   settings from other tasks; it is only ever held briefly.
+static SemaphoreHandle_t mqtt_client_mutex = NULL;
+static SemaphoreHandle_t mqtt_request_mutex = NULL;
+
+struct MqttPendingSettings
+{
+    String host;
+    int port;
+    bool tls;
+    String username;
+    String password;
+    String client_id;
+    String doserate_topic;
+    String dose_topic;
+};
+static MqttPendingSettings mqtt_pending_settings;
+static bool mqtt_settings_pending = false;      // guarded by mqtt_request_mutex
+static volatile bool mqtt_disconnect_pending = false;
+static volatile int mqtt_cached_state = MQTT_DISCONNECTED;
+
+// Select plain TCP or TLS transport and apply broker host/port from settings.
+// TLS mode encrypts traffic but does NOT verify the broker's certificate.
+// Caller must hold mqtt_client_mutex (or be in init before mqtt_task runs).
+static void mqtt_configure()
+{
+    if (get_mqtt_tls())
+    {
+        tlsClient.setInsecure();
+        tlsClient.setHandshakeTimeout(MQTT_TLS_HANDSHAKE_TIMEOUT_S);
+        client.setClient(tlsClient);
+    }
+    else
+    {
+        client.setClient(plainClient);
+    }
+    client.setServer(get_mqtt_host(), get_mqtt_port());
+}
 
 JsonDocument deserializeData(AsyncWebServerRequest *request, uint8_t *data)
 {
@@ -42,46 +93,77 @@ void wifi_settings_request_handler(AsyncWebServerRequest *request, uint8_t *data
     set_wifi_sta_pass((char *)pass);
 }
 
-int mqtt_connect(const char *mqtt_client_id, const char *mqtt_username, const char *mqtt_password)
+// Caller must hold mqtt_client_mutex.
+static void mqtt_connect(const char *mqtt_client_id, const char *mqtt_username, const char *mqtt_password)
 {
     if (!client.connected())
     {
-        if (client.connect(mqtt_client_id, mqtt_username, mqtt_password))
-        {
-        }
+        client.connect(mqtt_client_id, mqtt_username, mqtt_password);
     }
-    return client.state();
 }
 
+// Safe to call from any task (e.g. the GUI): the disconnect is carried out by
+// mqtt_task on its next iteration.
 void mqtt_disconnect()
 {
-    client.disconnect();
+    mqtt_disconnect_pending = true;
 }
 
+// Safe to call from any task: returns the last state seen by mqtt_task.
 int mqtt_state()
 {
-    return client.state();
+    return mqtt_cached_state;
+}
+
+// Apply any requests posted by other tasks. Caller must hold mqtt_client_mutex.
+static void mqtt_process_requests()
+{
+    bool reconfigure = false;
+    if (xSemaphoreTake(mqtt_request_mutex, portMAX_DELAY) == pdTRUE)
+    {
+        if (mqtt_settings_pending)
+        {
+            set_mqtt_host((char *)mqtt_pending_settings.host.c_str());
+            set_mqtt_port(mqtt_pending_settings.port);
+            set_mqtt_tls(mqtt_pending_settings.tls);
+            set_mqtt_username((char *)mqtt_pending_settings.username.c_str());
+            set_mqtt_password((char *)mqtt_pending_settings.password.c_str());
+            set_mqtt_client_id((char *)mqtt_pending_settings.client_id.c_str());
+            set_mqtt_doserate_topic((char *)mqtt_pending_settings.doserate_topic.c_str());
+            set_mqtt_dose_topic((char *)mqtt_pending_settings.dose_topic.c_str());
+            mqtt_settings_pending = false;
+            reconfigure = true;
+        }
+        xSemaphoreGive(mqtt_request_mutex);
+    }
+
+    if (reconfigure || mqtt_disconnect_pending)
+    {
+        mqtt_disconnect_pending = false;
+        client.disconnect();
+    }
+    if (reconfigure)
+    {
+        mqtt_configure();
+    }
 }
 
 void mqtt_settings_request_handler(AsyncWebServerRequest *request, uint8_t *data)
 {
     JsonDocument obj = deserializeData(request, data);
-    const char *mqtt_host = obj["broker"];
-    int mqtt_port = atoi(obj["port"]);
-    const char *mqtt_username = obj["username"];
-    const char *mqtt_password = obj["password"];
-    const char *mqtt_client_id = obj["clientId"];
-    const char *mqtt_doserate_topic = obj["doseTopic"];
-    const char *mqtt_dose_topic = obj["totalDoseTopic"];
-    set_mqtt_host((char *)mqtt_host);
-    set_mqtt_port(mqtt_port);
-    set_mqtt_username((char *)mqtt_username);
-    set_mqtt_password((char *)mqtt_password);
-    set_mqtt_client_id((char *)mqtt_client_id);
-    set_mqtt_doserate_topic((char *)mqtt_doserate_topic);
-    set_mqtt_dose_topic((char *)mqtt_dose_topic);
-    mqtt_disconnect();
-    client.setServer(get_mqtt_host(), get_mqtt_port());
+    if (xSemaphoreTake(mqtt_request_mutex, portMAX_DELAY) == pdTRUE)
+    {
+        mqtt_pending_settings.host = obj["broker"] | "";
+        mqtt_pending_settings.port = atoi(obj["port"] | "1883");
+        mqtt_pending_settings.tls = obj["tls"] | false;
+        mqtt_pending_settings.username = obj["username"] | "";
+        mqtt_pending_settings.password = obj["password"] | "";
+        mqtt_pending_settings.client_id = obj["clientId"] | "";
+        mqtt_pending_settings.doserate_topic = obj["doseTopic"] | "";
+        mqtt_pending_settings.dose_topic = obj["totalDoseTopic"] | "";
+        mqtt_settings_pending = true;
+        xSemaphoreGive(mqtt_request_mutex);
+    }
 }
 
 void set_settings_request_handler(AsyncWebServerRequest *request, uint8_t *data)
@@ -162,6 +244,15 @@ void list_available_networks_handler(AsyncWebServerRequest *request)
 int mqtt_connection_check_millis = 0;
 void mqtt_loop()
 {
+    if (xSemaphoreTake(mqtt_client_mutex, portMAX_DELAY) != pdTRUE)
+    {
+        return;
+    }
+
+    // Handle requests even when MQTT/WiFi is disabled, so a disconnect
+    // requested while disabling MQTT is still carried out.
+    mqtt_process_requests();
+
     if (get_wifi_enabled() && get_mqtt_enabled())
     {
         if ((millis() - mqtt_connection_check_millis) > mqtt_publish_interval)
@@ -181,6 +272,9 @@ void mqtt_loop()
         }
         client.loop();
     }
+
+    mqtt_cached_state = client.state();
+    xSemaphoreGive(mqtt_client_mutex);
 }
 
 JsonDocument doc;
@@ -241,16 +335,37 @@ void get_wifi_data_handler(AsyncWebServerRequest *request)
 void get_mqtt_data_handler(AsyncWebServerRequest *request)
 {
     JsonDocument data;
-    data["broker"] = get_mqtt_host();
-    data["port"] = get_mqtt_port();
-    data["username"] = get_mqtt_username();
-    data["password"] = get_mqtt_password();
-    data["clientId"] = get_mqtt_client_id();
-    // data["rootTopic"] = get_mqtt
-    data["doseTopic"] = get_mqtt_doserate_topic();
-    data["totalDoseTopic"] = get_mqtt_dose_topic();
     String jsonstr;
-    serializeJson(data, jsonstr);
+    // MQTT settings strings are only modified by mqtt_task while holding
+    // mqtt_request_mutex, so reading them under it is safe.
+    if (xSemaphoreTake(mqtt_request_mutex, portMAX_DELAY) == pdTRUE)
+    {
+        if (mqtt_settings_pending)
+        {
+            // Saved but not yet applied by mqtt_task: report what was saved
+            data["broker"] = mqtt_pending_settings.host;
+            data["port"] = mqtt_pending_settings.port;
+            data["tls"] = mqtt_pending_settings.tls;
+            data["username"] = mqtt_pending_settings.username;
+            data["password"] = mqtt_pending_settings.password;
+            data["clientId"] = mqtt_pending_settings.client_id;
+            data["doseTopic"] = mqtt_pending_settings.doserate_topic;
+            data["totalDoseTopic"] = mqtt_pending_settings.dose_topic;
+        }
+        else
+        {
+            data["broker"] = get_mqtt_host();
+            data["port"] = get_mqtt_port();
+            data["tls"] = get_mqtt_tls();
+            data["username"] = get_mqtt_username();
+            data["password"] = get_mqtt_password();
+            data["clientId"] = get_mqtt_client_id();
+            data["doseTopic"] = get_mqtt_doserate_topic();
+            data["totalDoseTopic"] = get_mqtt_dose_topic();
+        }
+        serializeJson(data, jsonstr);
+        xSemaphoreGive(mqtt_request_mutex);
+    }
     request->send(200, "application/json", jsonstr);
 }
 
@@ -273,6 +388,14 @@ void get_settings_data_handler(AsyncWebServerRequest *request)
 
 void connectivity_init()
 {
+    mqtt_client_mutex = xSemaphoreCreateMutex();
+    mqtt_request_mutex = xSemaphoreCreateMutex();
+    if (mqtt_client_mutex == NULL || mqtt_request_mutex == NULL)
+    {
+        Serial.println("Failed to create MQTT mutexes");
+        return;
+    }
+
     if (!SPIFFS.begin(true))
     {
         Serial.println("An Error has occurred while mounting SPIFFS");
@@ -334,11 +457,12 @@ void connectivity_init()
         enable_wifi();
     }
 
-    if (get_mqtt_enabled())
-    {
-        client.setServer(get_mqtt_host(), get_mqtt_port());
-    }
-    xTaskCreatePinnedToCore(mqtt_task, "mqtt_task", 4096, NULL, 1, NULL, 0);
+    // Configure regardless of the enabled flag, so enabling MQTT later from
+    // the GUI connects to the stored broker. mqtt_task isn't running yet, so
+    // no lock is needed here.
+    mqtt_configure();
+    // TLS handshake (mbedTLS) needs considerably more stack than plain TCP
+    xTaskCreatePinnedToCore(mqtt_task, "mqtt_task", 8192, NULL, 1, NULL, 0);
     xTaskCreatePinnedToCore(ws_task, "ws_task", 4096, NULL, 1, NULL, 0);
     websocket_init();
 }

@@ -74,6 +74,8 @@ After uploading the code to the ESP, open the settings cogwheel, and change the 
 ### What types of connectivity does OpenRad have?
 OpenRad has WiFi and MQTT connectivity to be able to remotely monitor the radiation levels from the Web interface.
 
+MQTT can optionally run over TLS 1.2 (enable "Use TLS" in the MQTT tab of the Web interface, usually with broker port 8883). The connection is encrypted, but the broker's certificate is not verified.
+
 ### How do I connect to OpenRad?
 To connect to OpenRad and access the web interface:
 

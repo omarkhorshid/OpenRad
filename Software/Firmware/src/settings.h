@@ -76,6 +76,8 @@ EXTERNC void set_wifi_sta_pass(char *pass);
 EXTERNC bool get_mqtt_enabled();
 EXTERNC char *get_mqtt_host();
 EXTERNC int get_mqtt_port();
+EXTERNC bool get_mqtt_tls();
+EXTERNC void set_mqtt_tls(bool en);
 EXTERNC char *get_mqtt_client_id();
 EXTERNC char *get_mqtt_username();
 EXTERNC char *get_mqtt_password();
