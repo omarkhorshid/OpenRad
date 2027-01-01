@@ -18,11 +18,49 @@ AsyncWebServer server(80);
 
 AsyncWebSocket ws("/ws");
 
+// PubSubClient busy-waits on Client::available() while waiting for broker
+// replies (up to its socket timeout) without ever blocking. That keeps the
+// CPU0 idle task from running and the task watchdog resets the device.
+// This wrapper delegates to the real transport but sleeps for one tick
+// whenever no data is available, turning those spins into blocking waits.
+class YieldingClient : public Client
+{
+public:
+    void setTransport(Client &c) { inner = &c; }
+
+    int connect(IPAddress ip, uint16_t port) override { return inner->connect(ip, port); }
+    int connect(const char *host, uint16_t port) override { return inner->connect(host, port); }
+    size_t write(uint8_t b) override { return inner->write(b); }
+    size_t write(const uint8_t *buf, size_t size) override { return inner->write(buf, size); }
+    int available() override
+    {
+        int n = inner->available();
+        if (n <= 0)
+        {
+            vTaskDelay(1);
+        }
+        return n;
+    }
+    int read() override { return inner->read(); }
+    int read(uint8_t *buf, size_t size) override { return inner->read(buf, size); }
+    int peek() override { return inner->peek(); }
+    void flush() override { inner->flush(); }
+    void stop() override { inner->stop(); }
+    uint8_t connected() override { return inner->connected(); }
+    operator bool() override { return inner->connected(); }
+
+private:
+    Client *inner = nullptr;
+};
+
 WiFiClient plainClient;
 WiFiClientSecure tlsClient;
-PubSubClient client(plainClient);
+YieldingClient mqttTransport;
+PubSubClient client(mqttTransport);
 
 #define MQTT_TLS_HANDSHAKE_TIMEOUT_S 10
+#define MQTT_RECONNECT_INTERVAL_MS 5000
+#define MQTT_SOCKET_TIMEOUT_S 5
 
 // Thread-safety model for the MQTT client:
 // - mqtt_client_mutex guards `client` (and the transports) plus the MQTT
@@ -62,13 +100,15 @@ static void mqtt_configure()
     {
         tlsClient.setInsecure();
         tlsClient.setHandshakeTimeout(MQTT_TLS_HANDSHAKE_TIMEOUT_S);
-        client.setClient(tlsClient);
+        mqttTransport.setTransport(tlsClient);
     }
     else
     {
-        client.setClient(plainClient);
+        mqttTransport.setTransport(plainClient);
     }
     client.setServer(get_mqtt_host(), get_mqtt_port());
+    // Give up on an unresponsive broker after 5 s instead of the default 15 s
+    client.setSocketTimeout(MQTT_SOCKET_TIMEOUT_S);
 }
 
 JsonDocument deserializeData(AsyncWebServerRequest *request, uint8_t *data)
@@ -253,21 +293,27 @@ void mqtt_loop()
     // requested while disabling MQTT is still carried out.
     mqtt_process_requests();
 
-    if (get_wifi_enabled() && get_mqtt_enabled())
+    // Only talk to the broker once the station is associated and has an IP.
+    // Calling into lwip/DNS (client.connect -> hostByName) while WiFi is still
+    // starting, in AP mode or after WiFi was turned off can crash the ESP32.
+    if (get_wifi_enabled() && get_mqtt_enabled() && (WiFi.status() == WL_CONNECTED))
     {
-        if ((millis() - mqtt_connection_check_millis) > mqtt_publish_interval)
+        if (!client.connected())
         {
-            if (!client.connected())
+            // Back off between connection attempts: each attempt blocks this
+            // task (DNS + TCP/TLS handshake), no point retrying every 500 ms
+            if ((millis() - mqtt_connection_check_millis) > MQTT_RECONNECT_INTERVAL_MS)
             {
                 mqtt_connect(get_mqtt_client_id(), get_mqtt_username(), get_mqtt_password());
+                mqtt_connection_check_millis = millis();
             }
-            else
-            {
-                String dr_payload = String(get_usv(), 4);
-                client.publish(get_mqtt_doserate_topic(), dr_payload.c_str());
-                String d_payload = String(get_dose(), 4);
-                client.publish(get_mqtt_dose_topic(), d_payload.c_str());
-            }
+        }
+        else if ((millis() - mqtt_connection_check_millis) > mqtt_publish_interval)
+        {
+            String dr_payload = String(get_usv(), 4);
+            client.publish(get_mqtt_doserate_topic(), dr_payload.c_str());
+            String d_payload = String(get_dose(), 4);
+            client.publish(get_mqtt_dose_topic(), d_payload.c_str());
             mqtt_connection_check_millis = millis();
         }
         client.loop();
@@ -461,7 +507,9 @@ void connectivity_init()
     // the GUI connects to the stored broker. mqtt_task isn't running yet, so
     // no lock is needed here.
     mqtt_configure();
-    // TLS handshake (mbedTLS) needs considerably more stack than plain TCP
+    // TLS handshake (mbedTLS) needs considerably more stack than plain TCP.
+    // (PubSubClient's busy-waits are made to block by YieldingClient, so this
+    // task doesn't starve the CPU0 idle task / trip the task watchdog.)
     xTaskCreatePinnedToCore(mqtt_task, "mqtt_task", 8192, NULL, 1, NULL, 0);
     xTaskCreatePinnedToCore(ws_task, "ws_task", 4096, NULL, 1, NULL, 0);
     websocket_init();
