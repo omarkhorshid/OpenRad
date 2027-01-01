@@ -53,14 +53,34 @@ private:
     Client *inner = nullptr;
 };
 
+// WiFiClientSecure::setInsecure() sets a protected flag that nothing in this
+// core version (2.0.x) clears again, and it takes precedence over setCACert().
+// This subclass can switch cleanly between the two modes.
+class MqttTlsClient : public WiFiClientSecure
+{
+public:
+    // ca_pem must stay valid while connected (it points into settings)
+    void useCACert(const char *ca_pem)
+    {
+        setInsecure(); // reset cert/key/psk pointers
+        _use_insecure = false;
+        setCACert(ca_pem);
+    }
+    void useInsecure() { setInsecure(); }
+};
+
 WiFiClient plainClient;
-WiFiClientSecure tlsClient;
+MqttTlsClient tlsClient;
 YieldingClient mqttTransport;
 PubSubClient client(mqttTransport);
 
 #define MQTT_TLS_HANDSHAKE_TIMEOUT_S 10
 #define MQTT_RECONNECT_INTERVAL_MS 5000
 #define MQTT_SOCKET_TIMEOUT_S 5
+// Certificate validity dates can't be checked until NTP has set the clock
+#define MQTT_MIN_VALID_EPOCH 1700000000 // 2023-11-14
+// Largest accepted POST /settings/mqtt body (CA cert + other fields)
+#define MQTT_SETTINGS_MAX_BODY (MQTT_CA_CERT_MAX_LEN + 2048)
 
 // Thread-safety model for the MQTT client:
 // - mqtt_client_mutex guards `client` (and the transports) plus the MQTT
@@ -85,20 +105,35 @@ struct MqttPendingSettings
     String client_id;
     String doserate_topic;
     String dose_topic;
+    String ca_cert;
 };
 static MqttPendingSettings mqtt_pending_settings;
 static bool mqtt_settings_pending = false;      // guarded by mqtt_request_mutex
 static volatile bool mqtt_disconnect_pending = false;
 static volatile int mqtt_cached_state = MQTT_DISCONNECTED;
 
+static bool mqtt_verify_server_cert()
+{
+    return get_mqtt_tls() && (get_mqtt_ca_cert()[0] != '\0');
+}
+
 // Select plain TCP or TLS transport and apply broker host/port from settings.
-// TLS mode encrypts traffic but does NOT verify the broker's certificate.
+// TLS verifies the broker's certificate against the stored CA certificate
+// (including the host name); with no CA certificate stored it encrypts
+// without verifying.
 // Caller must hold mqtt_client_mutex (or be in init before mqtt_task runs).
 static void mqtt_configure()
 {
     if (get_mqtt_tls())
     {
-        tlsClient.setInsecure();
+        if (mqtt_verify_server_cert())
+        {
+            tlsClient.useCACert(get_mqtt_ca_cert());
+        }
+        else
+        {
+            tlsClient.useInsecure();
+        }
         tlsClient.setHandshakeTimeout(MQTT_TLS_HANDSHAKE_TIMEOUT_S);
         mqttTransport.setTransport(tlsClient);
     }
@@ -138,7 +173,29 @@ static void mqtt_connect(const char *mqtt_client_id, const char *mqtt_username, 
 {
     if (!client.connected())
     {
-        client.connect(mqtt_client_id, mqtt_username, mqtt_password);
+        if (client.connect(mqtt_client_id, mqtt_username, mqtt_password))
+        {
+            Serial.println("MQTT connected");
+            return;
+        }
+        // PubSubClient state: -4 timeout, -2 TCP/TLS connect failed,
+        // 1..5 broker rejected the CONNECT (see MQTT_CONNECT_* in connectivity.h)
+        Serial.printf("MQTT connect failed, state %d\n", client.state());
+        if (get_mqtt_tls())
+        {
+            // lastError() holds the last start_ssl_client() result: a negative
+            // mbedTLS/socket error, or the (positive) socket fd if TLS succeeded
+            char err[96];
+            int tls_result = tlsClient.lastError(err, sizeof(err));
+            if (tls_result < 0)
+            {
+                Serial.printf("MQTT TLS error %d: %s\n", tls_result, err);
+            }
+            else
+            {
+                Serial.println("MQTT TLS handshake OK, failure was at MQTT level");
+            }
+        }
     }
 }
 
@@ -163,6 +220,11 @@ static void mqtt_process_requests()
     {
         if (mqtt_settings_pending)
         {
+            // Disconnect before replacing the settings strings: the client and
+            // the TLS transport hold raw pointers into them (host, CA cert).
+            client.disconnect();
+            mqtt_disconnect_pending = false;
+            set_mqtt_ca_cert(mqtt_pending_settings.ca_cert.c_str());
             set_mqtt_host((char *)mqtt_pending_settings.host.c_str());
             set_mqtt_port(mqtt_pending_settings.port);
             set_mqtt_tls(mqtt_pending_settings.tls);
@@ -177,7 +239,7 @@ static void mqtt_process_requests()
         xSemaphoreGive(mqtt_request_mutex);
     }
 
-    if (reconfigure || mqtt_disconnect_pending)
+    if (mqtt_disconnect_pending)
     {
         mqtt_disconnect_pending = false;
         client.disconnect();
@@ -188,22 +250,52 @@ static void mqtt_process_requests()
     }
 }
 
-void mqtt_settings_request_handler(AsyncWebServerRequest *request, uint8_t *data)
+// data must hold the complete request body (len bytes). Sends the response.
+void mqtt_settings_request_handler(AsyncWebServerRequest *request, const char *data, size_t len)
 {
-    JsonDocument obj = deserializeData(request, data);
+    JsonDocument obj;
+    if (deserializeJson(obj, data, len))
+    {
+        request->send(400, "application/json", "{\"message\":\"Couldn't parse the request content.\"}");
+        return;
+    }
+    String ca_cert = obj["caCert"] | "";
+    ca_cert.trim();
+    if (ca_cert.length() > MQTT_CA_CERT_MAX_LEN)
+    {
+        request->send(400, "application/json", "{\"message\":\"CA certificate is too large (max 4096 bytes).\"}");
+        return;
+    }
+    if (ca_cert.length() && ca_cert.indexOf("-----BEGIN CERTIFICATE-----") < 0)
+    {
+        request->send(400, "application/json", "{\"message\":\"CA certificate must be in PEM format (-----BEGIN CERTIFICATE-----).\"}");
+        return;
+    }
     if (xSemaphoreTake(mqtt_request_mutex, portMAX_DELAY) == pdTRUE)
     {
+        mqtt_pending_settings.ca_cert = ca_cert;
         mqtt_pending_settings.host = obj["broker"] | "";
         mqtt_pending_settings.port = atoi(obj["port"] | "1883");
         mqtt_pending_settings.tls = obj["tls"] | false;
         mqtt_pending_settings.username = obj["username"] | "";
-        mqtt_pending_settings.password = obj["password"] | "";
+        // The web UI never receives the stored password, so an empty or missing
+        // password means "keep the current one" (or one saved but not yet applied).
+        const char *password = obj["password"] | "";
+        if (password[0] != '\0')
+        {
+            mqtt_pending_settings.password = password;
+        }
+        else if (!mqtt_settings_pending)
+        {
+            mqtt_pending_settings.password = get_mqtt_password();
+        }
         mqtt_pending_settings.client_id = obj["clientId"] | "";
         mqtt_pending_settings.doserate_topic = obj["doseTopic"] | "";
         mqtt_pending_settings.dose_topic = obj["totalDoseTopic"] | "";
         mqtt_settings_pending = true;
         xSemaphoreGive(mqtt_request_mutex);
     }
+    request->send(200, "application/json", "{\"message\":\"OK\"}");
 }
 
 void set_settings_request_handler(AsyncWebServerRequest *request, uint8_t *data)
@@ -302,7 +394,10 @@ void mqtt_loop()
         {
             // Back off between connection attempts: each attempt blocks this
             // task (DNS + TCP/TLS handshake), no point retrying every 500 ms
-            if ((millis() - mqtt_connection_check_millis) > MQTT_RECONNECT_INTERVAL_MS)
+            // With certificate verification the clock must be set (NTP) first,
+            // otherwise mbedTLS rejects the certificate as not yet valid
+            bool clock_ok = !mqtt_verify_server_cert() || (time(nullptr) > MQTT_MIN_VALID_EPOCH);
+            if (clock_ok && (millis() - mqtt_connection_check_millis) > MQTT_RECONNECT_INTERVAL_MS)
             {
                 mqtt_connect(get_mqtt_client_id(), get_mqtt_username(), get_mqtt_password());
                 mqtt_connection_check_millis = millis();
@@ -393,10 +488,11 @@ void get_mqtt_data_handler(AsyncWebServerRequest *request)
             data["port"] = mqtt_pending_settings.port;
             data["tls"] = mqtt_pending_settings.tls;
             data["username"] = mqtt_pending_settings.username;
-            data["password"] = mqtt_pending_settings.password;
+            data["passwordSet"] = mqtt_pending_settings.password.length() > 0;
             data["clientId"] = mqtt_pending_settings.client_id;
             data["doseTopic"] = mqtt_pending_settings.doserate_topic;
             data["totalDoseTopic"] = mqtt_pending_settings.dose_topic;
+            data["caCert"] = mqtt_pending_settings.ca_cert;
         }
         else
         {
@@ -404,10 +500,11 @@ void get_mqtt_data_handler(AsyncWebServerRequest *request)
             data["port"] = get_mqtt_port();
             data["tls"] = get_mqtt_tls();
             data["username"] = get_mqtt_username();
-            data["password"] = get_mqtt_password();
+            data["passwordSet"] = get_mqtt_password()[0] != '\0';
             data["clientId"] = get_mqtt_client_id();
             data["doseTopic"] = get_mqtt_doserate_topic();
             data["totalDoseTopic"] = get_mqtt_dose_topic();
+            data["caCert"] = get_mqtt_ca_cert();
         }
         serializeJson(data, jsonstr);
         xSemaphoreGive(mqtt_request_mutex);
@@ -479,10 +576,34 @@ void connectivity_init()
     server.on("/settings/wifi", HTTP_GET, [](AsyncWebServerRequest *request)
               { get_wifi_data_handler(request); });
 
+    // The body can arrive in several chunks (a CA certificate makes it larger
+    // than one TCP segment), so collect it before parsing. request->_tempObject
+    // is freed by the server when the request is destroyed.
     server.on("/settings/mqtt", HTTP_POST, [](AsyncWebServerRequest *request) {}, NULL, [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total)
               {
-        mqtt_settings_request_handler(request, data);
-        request->send(200, "application/json", "{\"message\":\"OK\"}"); });
+        if (total > MQTT_SETTINGS_MAX_BODY)
+        {
+            if (index == 0)
+                request->send(413, "application/json", "{\"message\":\"Request too large.\"}");
+            return;
+        }
+        if (index == 0)
+        {
+            request->_tempObject = malloc(total + 1);
+        }
+        char *body = (char *)request->_tempObject;
+        if (body == NULL)
+        {
+            if (index == 0)
+                request->send(500, "application/json", "{\"message\":\"Out of memory.\"}");
+            return;
+        }
+        memcpy(body + index, data, len);
+        if (index + len == total)
+        {
+            body[total] = '\0';
+            mqtt_settings_request_handler(request, body, total);
+        } });
 
     server.on("/settings/mqtt", HTTP_GET, [](AsyncWebServerRequest *request)
               { get_mqtt_data_handler(request); });

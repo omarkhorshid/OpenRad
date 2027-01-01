@@ -78,6 +78,11 @@ EXTERNC char *get_mqtt_host();
 EXTERNC int get_mqtt_port();
 EXTERNC bool get_mqtt_tls();
 EXTERNC void set_mqtt_tls(bool en);
+// Max stored CA certificate (PEM) size: fits a root plus an intermediate
+#define MQTT_CA_CERT_MAX_LEN 4096
+void load_mqtt_ca_cert();
+char *get_mqtt_ca_cert();
+void set_mqtt_ca_cert(const char *pem);
 EXTERNC char *get_mqtt_client_id();
 EXTERNC char *get_mqtt_username();
 EXTERNC char *get_mqtt_password();
