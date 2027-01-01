@@ -113,6 +113,21 @@
             border-radius: 5px;
             box-sizing: border-box;
         }
+        .form-group textarea {
+            width: 100%;
+            padding: 10px;
+            border: 1px solid #ccc;
+            border-radius: 5px;
+            box-sizing: border-box;
+            font-family: monospace;
+            font-size: 12px;
+            resize: vertical;
+        }
+        .form-group .form-hint {
+            display: block;
+            margin-top: 5px;
+            opacity: 0.75;
+        }
         .form-group input[type="submit"] {
             background-color: #333;
             color: white;
@@ -718,6 +733,21 @@
                     <input type="number" id="port" name="port" min="1" max="65535" required>
                 </div>
                 <div class="form-group">
+                    <div class="Setting-item">
+                        <label for="mqttTls" class="toggle-label" title="Encrypts the connection with TLS 1.2.">Use TLS:</label>
+                        <label class="toggle-switch">
+                            <input type="checkbox" id="mqttTls" name="tls" class="toggle-checkbox" onchange="onMQTTTlsToggle()">
+                            <span class="slider round"></span>
+                        </label>
+                    </div>
+                </div>
+                <div class="form-group" id="mqttCaCertGroup" style="display: none;">
+                    <label for="mqttCaCert">CA Certificate (PEM, optional):</label>
+                    <textarea id="mqttCaCert" name="caCert" rows="6" maxlength="4096" spellcheck="false"
+                        placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"></textarea>
+                    <small id="mqttCaCertHint" class="form-hint"></small>
+                </div>
+                <div class="form-group">
                     <label for="username">Username:</label>
                     <input type="text" id="username" name="username">
                 </div>
@@ -1146,6 +1176,8 @@
         formData.forEach(function(value, key){
             mqttSettings[key] = value;
         });
+        // FormData omits unchecked boxes and sends "on" for checked ones; send a real boolean
+        mqttSettings.tls = document.getElementById("mqttTls").checked;
 
         try {
             const response = await fetch('/settings/mqtt', {
@@ -1158,12 +1190,13 @@
             const data = await response.json();
             if (response.ok) {
                 showToast("Your MQTT settings have been saved successfully.", 'success');
+                updateMQTTCaCertHint();
             } else {
                 throw new Error(data.message || 'Failed to save MQTT settings');
             }
         } catch (error) {
             console.error('Error saving MQTT settings:', error.message);
-            showToast("Failed to save MQTT settings", 'error');
+            showToast("Failed to save MQTT settings: " + error.message, 'error');
         }
     }
 
@@ -1178,12 +1211,18 @@
                 const data = await response.json();
                 document.getElementById("broker").value = data.broker;
                 document.getElementById("port").value = data.port;
+                document.getElementById("mqttTls").checked = !!data.tls;
                 document.getElementById("username").value = data.username;
-                //document.getElementById("mqttPassword").value = data.password;
-                document.getElementById("mqttPassword").placeholder = data.password; // replace if you don't care about security
+                // The stored password is never sent to the browser; leaving the
+                // field empty when saving keeps it
+                document.getElementById("mqttPassword").value = "";
+                document.getElementById("mqttPassword").placeholder = data.passwordSet ? "•••••••• (unchanged)" : "";
                 document.getElementById("clientId").value = data.clientId;
                 document.getElementById("doseTopic").value = data.doseTopic;
                 document.getElementById("totalDoseTopic").value = data.totalDoseTopic;
+                document.getElementById("mqttCaCert").value = data.caCert || "";
+                updateMQTTCaCertVisibility();
+                updateMQTTCaCertHint();
             } else {
                 throw new Error(data.message || 'Failed to load MQTT settings');
             }
@@ -1193,6 +1232,37 @@
             showToast("Failed to load MQTT settings", 'error');
         }
     }
+
+    // Switch between the standard MQTT (1883) and MQTT over TLS (8883) ports
+    // when TLS is toggled, unless the user has set a custom port
+    function onMQTTTlsToggle() {
+        const port = document.getElementById("port");
+        const tls = document.getElementById("mqttTls").checked;
+        if (tls && port.value === "1883") {
+            port.value = "8883";
+        } else if (!tls && port.value === "8883") {
+            port.value = "1883";
+        }
+        updateMQTTCaCertVisibility();
+    }
+
+    // The CA certificate only applies to TLS connections
+    function updateMQTTCaCertVisibility() {
+        const tls = document.getElementById("mqttTls").checked;
+        document.getElementById("mqttCaCertGroup").style.display = tls ? "" : "none";
+    }
+
+    // Explain what the CA certificate field currently means
+    function updateMQTTCaCertHint() {
+        const hasCert = document.getElementById("mqttCaCert").value.trim() !== "";
+        document.getElementById("mqttCaCertHint").textContent = hasCert
+            ? "The broker's certificate and host name are verified against this CA."
+            : "No CA certificate: the connection is encrypted but the broker is not verified.";
+    }
+
+    document.addEventListener("DOMContentLoaded", function() {
+        document.getElementById("mqttCaCert").addEventListener("input", updateMQTTCaCertHint);
+    });
 
     // Call the loadMQTTSettings() function on startup
     loadMQTTSettings()
@@ -1479,7 +1549,8 @@
                 const inputs = form.querySelectorAll("input, select, textarea");
                 const currentInput = document.activeElement;
                 const currentIndex = Array.from(inputs).indexOf(currentInput);
-                if (currentInput.id !== "saveMQTTButton") {
+                // Enter inserts a newline in the CA certificate textarea
+                if (currentInput.tagName !== "TEXTAREA" && currentInput.id !== "saveMQTTButton") {
                     const nextIndex = currentIndex + 1;
                     if (currentIndex < inputs.length - 1) {
                         inputs[nextIndex].focus();
@@ -1548,7 +1619,7 @@
     window.onload = loadSettings;
 
     // Event listeners to save settings whenever a value changes
-    document.querySelectorAll('input[type="checkbox"], input[type="number"]').forEach(input => {
+    document.querySelectorAll('input[type="checkbox"]:not(#mqttTls), input[type="number"]').forEach(input => {
         input.addEventListener('change', async function() {
             const settings = {
                 "generalSettings": {

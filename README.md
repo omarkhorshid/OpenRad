@@ -74,6 +74,18 @@ After uploading the code to the ESP, open the settings cogwheel, and change the 
 ### What types of connectivity does OpenRad have?
 OpenRad has WiFi and MQTT connectivity to be able to remotely monitor the radiation levels from the Web interface.
 
+MQTT can optionally run over TLS 1.2. In the MQTT tab of the Web interface:
+- Enable **Use TLS** (the port switches to the usual 8883).
+- Optionally paste the broker's **CA certificate** (PEM, max 4 KB). When set, the broker's certificate and host name are verified against it, so enter the broker's host name (not its IP) as the address. Paste the CA that signed the broker's certificate, not the broker's own certificate. Verification waits until the clock is set over NTP, so the device needs internet access.
+- If the CA field is left empty, the connection is encrypted but the broker is not verified.
+
+Leaving the password field empty when saving keeps the stored password; the password is never sent back to the browser. MQTT runs only when the device is connected to a WiFi network (not in Access Point mode).
+
+### How does OpenRad protect the battery?
+When running on battery, OpenRad checks the cell voltage every 2 seconds. If it reads at or below ~3.2 V (0%) three times in a row, the device turns off the tube high voltage and the display, saves its data and goes into deep sleep. The sleep timer is disabled in this case, so the device only wakes on the button, and if the battery is still flat it goes straight back to sleep before starting the display or WiFi. Charge the battery over USB to use the device again.
+
+Deep sleep still draws a small current, so don't leave a flat cell in the device for long periods; a protected 18650 cell is recommended.
+
 ### How do I connect to OpenRad?
 To connect to OpenRad and access the web interface:
 

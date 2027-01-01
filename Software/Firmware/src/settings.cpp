@@ -24,6 +24,8 @@ String wifi_sta_pass = "";
 bool mqtt_enabled = DEFAULT_MQTT_ENABLED;
 String mqtt_host = "";
 int mqtt_port = 1883;
+bool mqtt_tls = false;
+String mqtt_ca_cert = "";
 String mqtt_client_id = "";
 String mqtt_username = "";
 String mqtt_password = "";
@@ -59,6 +61,8 @@ void load_settings()
     mqtt_enabled = preferences.getBool("mqtt_en", DEFAULT_MQTT_ENABLED);
     mqtt_host = preferences.getString("mqtt_host", "");
     mqtt_port = preferences.getInt("mqtt_port", 1883);
+    mqtt_tls = preferences.getBool("mqtt_tls", false);
+    load_mqtt_ca_cert();
     mqtt_client_id = preferences.getString("mqtt_client", "");
     mqtt_username = preferences.getString("mqtt_user", "");
     mqtt_password = preferences.getString("mqtt_passwd", "");
@@ -89,6 +93,8 @@ void factory_reset()
     mqtt_enabled = DEFAULT_MQTT_ENABLED;
     mqtt_host = "";
     mqtt_port = 1883;
+    mqtt_tls = false;
+    mqtt_ca_cert = ""; // its NVS key is removed by preferences.clear()
     mqtt_client_id = "";
     mqtt_username = "";
     mqtt_password = "";
@@ -114,6 +120,7 @@ void factory_reset()
     preferences.putBool("mqtt_en", DEFAULT_MQTT_ENABLED);
     preferences.putString("mqtt_host", "");
     preferences.putInt("mqtt_port", 1883);
+    preferences.putBool("mqtt_tls", false);
     preferences.putString("mqtt_client", "");
     preferences.putString("mqtt_user", "");
     preferences.putString("mqtt_passwd", "");
@@ -427,6 +434,58 @@ char *get_mqtt_host()
 int get_mqtt_port()
 {
     return mqtt_port;
+}
+
+bool get_mqtt_tls()
+{
+    return mqtt_tls;
+}
+
+void set_mqtt_tls(bool en)
+{
+    preferences.putBool("mqtt_tls", en);
+    mqtt_tls = en;
+}
+
+// The CA certificate (PEM) can exceed NVS's ~4000 byte string limit for
+// chains, so it is stored as a blob.
+void load_mqtt_ca_cert()
+{
+    mqtt_ca_cert = "";
+    size_t len = preferences.getBytesLength("mqtt_ca");
+    if (len == 0 || len > MQTT_CA_CERT_MAX_LEN)
+    {
+        return;
+    }
+    char *buf = (char *)malloc(len + 1);
+    if (buf == NULL)
+    {
+        return;
+    }
+    preferences.getBytes("mqtt_ca", buf, len);
+    buf[len] = '\0';
+    mqtt_ca_cert = buf;
+    free(buf);
+}
+
+// Empty string = no CA certificate (TLS without server verification)
+char *get_mqtt_ca_cert()
+{
+    return (char *)mqtt_ca_cert.c_str();
+}
+
+void set_mqtt_ca_cert(const char *pem)
+{
+    size_t len = strlen(pem);
+    if (len == 0)
+    {
+        preferences.remove("mqtt_ca");
+    }
+    else
+    {
+        preferences.putBytes("mqtt_ca", pem, len);
+    }
+    mqtt_ca_cert = pem;
 }
 
 char *get_mqtt_client_id()
