@@ -19,6 +19,11 @@ void setup()
 {
   Serial.begin(9600);
   load_settings();
+  // Protect the 18650: if the cell is flat (and not on USB), go back to sleep
+  // before the display, tube HV or WiFi draw any current. Covers both timer
+  // and button wake-ups.
+  if (battery_critically_low())
+    enter_low_battery_sleep(false);
   measurement_init();
   geiger_tube_init();
   wakeup_handler();
@@ -38,8 +43,7 @@ void loop()
   if ((millis() - gui_timer_handler) > 5)
   {
     lv_timer_handler();
-    if (!get_bat_charge_lvl())
-      enter_deep_sleep();
+    check_low_battery();
     gui_timer_handler = millis();
   }
 }

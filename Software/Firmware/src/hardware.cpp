@@ -154,18 +154,22 @@ int volt_to_level(double volts)
   return idx;
 }
 
-double bat_volt_smoothed = -1;
-double read_battery_voltage()
+// Averaged, unsmoothed battery voltage reading.
+double read_battery_voltage_raw()
 {
   int totalValue = 0;
-  int averageValue = 0;
   for (int i = 0; i < BAT_AVG_SAMPLES; i++)
   {
     totalValue += analogRead(BAT_ADC_PIN);
   }
-  averageValue = totalValue / BAT_AVG_SAMPLES;
-  double volts;
-  volts = averageValue * BAT_ADC_CONV_RATE / 1000;
+  int averageValue = totalValue / BAT_AVG_SAMPLES;
+  return averageValue * BAT_ADC_CONV_RATE / 1000;
+}
+
+double bat_volt_smoothed = -1;
+double read_battery_voltage()
+{
+  double volts = read_battery_voltage_raw();
   if (volts >= MIN_USB_VOLAGE)
   {
     return volts;
@@ -181,6 +185,67 @@ double read_battery_voltage()
 int get_bat_charge_lvl()
 {
   return volt_to_level(read_battery_voltage());
+}
+
+// True when running on battery (not USB) and the cell is at the 0% cutoff.
+// Uses an unsmoothed reading so it is valid straight after boot.
+bool battery_critically_low()
+{
+  return volt_to_level(read_battery_voltage_raw()) == 0;
+}
+
+// Deep sleep to protect the 18650 from over-discharge. Unlike enter_deep_sleep(),
+// the wake-up timer is always disabled, so the device only wakes on the OK button
+// (and then goes straight back to sleep from setup() while the cell is still low).
+// hw_initialised: false when called early in setup(), before the display is
+// initialised and the stored dose is loaded into the measurement.
+void enter_low_battery_sleep(bool hw_initialised)
+{
+  // Make sure the HV boost converter is off and its gate stays low in deep sleep.
+  // (LEDC channel 0 is only set up once geiger_tube_init() has run.)
+  if (hw_initialised)
+  {
+    ledcWrite(0, 0);
+    ledcDetachPin(TUBE_HV_PIN);
+  }
+  pinMode(TUBE_HV_PIN, OUTPUT);
+  digitalWrite(TUBE_HV_PIN, LOW);
+  gpio_hold_en((gpio_num_t)TUBE_HV_PIN);
+
+  if (hw_initialised)
+  {
+    turn_display_off();
+    store_persistent_data();
+  }
+  disable_wakeup_timer();
+  esp_sleep_enable_ext0_wakeup(WAKEUP_GPIO_NUM, 0);
+  esp_deep_sleep_start();
+}
+
+#define LOW_BAT_CHECK_INTERVAL_MS 2000
+#define LOW_BAT_CONSECUTIVE_READINGS 3
+unsigned long low_bat_check_millis = 0;
+int low_bat_count = 0;
+// Call from loop(): sleeps only after several consecutive critical readings,
+// so short voltage dips (WiFi TX, buzzer, HV) don't trigger it.
+void check_low_battery()
+{
+  if ((millis() - low_bat_check_millis) < LOW_BAT_CHECK_INTERVAL_MS)
+  {
+    return;
+  }
+  low_bat_check_millis = millis();
+  if (battery_critically_low())
+  {
+    if (++low_bat_count >= LOW_BAT_CONSECUTIVE_READINGS)
+    {
+      enter_low_battery_sleep(true);
+    }
+  }
+  else
+  {
+    low_bat_count = 0;
+  }
 }
 
 void enable_wakeup_timer(int ms)
@@ -268,6 +333,7 @@ void set_tube_voltage(unsigned char level)
 
 void geiger_tube_init()
 {
+  gpio_hold_dis((gpio_num_t)TUBE_HV_PIN); // released after a low-battery sleep
   pinMode(TUBE_DETECT_PIN, INPUT_PULLUP);
   pinMode(TUBE_HV_PIN, OUTPUT);
   ledcSetup(0, TUBE_HV_FREQ, 8);

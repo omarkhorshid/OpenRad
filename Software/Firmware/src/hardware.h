@@ -43,6 +43,9 @@ void wakeup_handler();
 void hardware_init();
 void sound_alarm();
 int get_bat_charge_lvl();
+bool battery_critically_low();
+void enter_low_battery_sleep(bool hw_initialised);
+void check_low_battery();
 void clicker();
 EXTERNC void apply_screen_brightness(int val);
 
