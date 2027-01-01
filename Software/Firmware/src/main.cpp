@@ -18,9 +18,6 @@ void IRAM_ATTR geiger_isr()
 void setup()
 {
   Serial.begin(9600);
-  // Diagnostics: 1=power-on 3=software 4=panic/exception 5/6/7=watchdog
-  // 8=deep sleep wake 9=brownout (see esp_reset_reason_t)
-  Serial.printf("Reset reason: %d\n", (int)esp_reset_reason());
   load_settings();
   // Protect the 18650: if the cell is flat (and not on USB), go back to sleep
   // before the display, tube HV or WiFi draw any current. Covers both timer
